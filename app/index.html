@@ -1037,10 +1037,307 @@ function applyRewardsMode(){
   if(typeof navigate==='function') navigate('loyalty');
 }
 
+// ── Privilege server ────────────────────────────────────────────────────
+// Shared by the business and rewards apps. Edit packages/client, not here.
+// The key below is meant to be public; the server checks who is asking.
+const PV_URL = 'https://kiuanojuxvhbafxorgwn.supabase.co';
+const PV_KEY = 'sb_publishable_hVEEXK3D1bkiWjLZtNqyHA_OpH6BGyf';
+function pvClient(storeKey) {
+  const load = () => { try { return JSON.parse(localStorage.getItem(storeKey) || 'null'); } catch (e) { return null; } };
+  const save = s => { if (s) localStorage.setItem(storeKey, JSON.stringify(s)); else localStorage.removeItem(storeKey); };
+  const fail = (msg, status, data) => Object.assign(new Error(msg), { status: status || 0, data: data || {} });
+  async function post(path, body, token, method) {
+    let r, data;
+    const stop = new AbortController(), t = setTimeout(() => stop.abort(), 20000);
+    try {
+      r = await fetch(PV_URL + path, { method: method || 'POST', body: JSON.stringify(body || {}), signal: stop.signal,
+        headers: Object.assign({ apikey: PV_KEY, 'content-type': 'application/json' }, token ? { authorization: 'Bearer ' + token } : {}) });
+      data = await r.json().catch(() => ({}));
+    } catch (e) { throw fail('No connection. Check your internet and try again.'); }
+    finally { clearTimeout(t); }
+    if (!r.ok) throw fail(data.error || data.reason || data.msg || 'Something went wrong. Try again in a minute.', r.status, data);
+    return data;
+  }
+  function keep(d) {
+    if (!d.access_token) return null;
+    const s = { access: d.access_token, refresh: d.refresh_token, until: Date.now() + (d.expires_in || 3600) * 1000,
+      id: d.user && d.user.id, email: (d.user && d.user.email) || null };
+    save(s); return s;
+  }
+  let refreshing = null;
+  async function token() {
+    const s = load();
+    if (!s) return null;
+    if (s.until - Date.now() > 60000) return s.access;
+    refreshing = refreshing || post('/auth/v1/token?grant_type=refresh_token', { refresh_token: s.refresh })
+      .then(keep).finally(() => { refreshing = null; });
+    return (await refreshing).access;
+  }
+  return {
+    on: /^https?:$/.test(location.protocol),
+    session: load,
+    async call(action, body) { return post('/functions/v1/rewards-api', Object.assign({ action }, body), await token()); },
+    async claim(c) { return post('/functions/v1/claim-receipt', c, await token()); },
+    // An account with no name, email or phone number behind it.
+    async anonymous() { return load() || keep(await post('/auth/v1/signup', {})); },
+    async signUp(email, password) { return keep(await post('/auth/v1/signup', { email, password })); },
+    async signIn(email, password) { return keep(await post('/auth/v1/token?grant_type=password', { email, password })); },
+    async forgot(email) { await post('/auth/v1/recover', { email }); },
+    async setPassword(access, password) { await post('/auth/v1/user', { password }, access, 'PUT'); },
+    signOut() { const s = load(); save(null); if (s) post('/auth/v1/logout', {}, s.access).catch(() => {}); }
+  };
+}
+// The server's ledger in the event names the app already draws. The chain
+// itself is kept untouched beside it, because that is what verifies.
+function pvEvents(chain, mechanic) {
+  if (mechanic === 'points') return chain;
+  return chain.map(e => e.type === 'redeem' ? Object.assign({}, e, { type: 'stampRedeem', count: e.pts })
+    : Object.assign({}, e, { type: 'stamp', count: e.pts, refund: e.type === 'adjust' }));
+}
+// ── Rewards app, connected ──────────────────────────────────────────────
+const PV = pvClient('pvSession_v1');
+const PV_BTN = 'width:100%;padding:13px;background:var(--gold);border:none;border-radius:10px;font-size:13.5px;font-weight:600;color:#0D1117;cursor:pointer;font-family:inherit;margin-top:12px';
+const pvTitle = t => '<div style="font-size:17px;font-weight:600;color:var(--text);line-height:1.35">' + escM(t) + '</div>';
+const pvPara = t => '<div style="font-size:12px;color:var(--text2);line-height:1.6;margin-top:7px">' + escM(t) + '</div>';
+const pvCard = n => MERCHANTS.find(m => m.server && m.bizNum === n) || null;
+
+// pvLink(): PURE. A till QR says #j=<shop>; a receipt says
+// #c=<shop>|<order>|<total>|<time rung up>. Anything else is not ours.
+function pvLink(textIn) {
+  let h = String(textIn || ''); const at = h.indexOf('#');
+  if (at < 0) return null;
+  if (at > 0) { try { const u = new URL(h); if (!/\/(rewards|app)\/(index\.html)?$/.test(u.pathname)) return null; } catch (e) { return null; } }
+  h = h.slice(at + 1);
+  try { h = decodeURIComponent(h); } catch (e) { return null; }
+  let m = /^j=(\d{1,12})$/.exec(h);
+  if (m) return { bizNum: Number(m[1]) };
+  m = /^c=(\d{1,12})\|#?([^|]{1,40})\|([^|]{1,24})\|([^|]{10,40})$/.exec(h);
+  if (!m) return null;
+  const total = m[3].replace(/,/g, '').trim();
+  // "2026-12-26 22:19:00 +0400" is what a till prints; Safari only reads ISO.
+  const iso = m[4].trim().replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d) ?([+-]\d\d):?(\d\d)$/, '$1T$2$3:$4').replace(/ UTC$/, 'Z').replace(/^(\d{4}-\d\d-\d\d) /, '$1T');
+  if (!/^\d+(\.\d+)?$/.test(total) || isNaN(new Date(iso))) return null;
+  return { bizNum: Number(m[1]), claim: { bizNum: Number(m[1]), label: m[2].trim(), total, issuedAt: new Date(iso).toISOString() } };
+}
+
+// Shop text ends up inside this app's markup, so quotes become typographic
+// and angle brackets go. Nothing a shop types can be read as code.
+function pvPlain(v) {
+  if (typeof v === 'string') return v.replace(/[<>`]/g, '').replace(/'/g, '’').replace(/"/g, '”');
+  if (Array.isArray(v)) return v.map(pvPlain);
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, pvPlain(x)]));
+  return v;
+}
+const pvAmp = v => typeof v === 'string' ? v.replace(/&amp;/g, '&') : Array.isArray(v) ? v.map(pvAmp)
+  : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, pvAmp(x)])) : v;
+
+// pvApply(): the server's cards become the wallet's cards. Same objects are
+// kept, so an open sheet and the saved order survive a refresh.
+function pvApply(d) {
+  if (d.memberNo) Store.set('privilegeNo_v1', { no: d.memberNo, assignedAt: new Date().toISOString(), deviceAssigned: false });
+  d.cards.forEach(c => {
+    const rec = pvPlain(c.record), n = pvAmp(recordToNearby(rec));
+    let card = pvCard(c.record.bizNum);
+    if (!card) {
+      let id = Date.now(); while (MERCHANTS.some(x => x.id === id)) id++;
+      card = { id, server: true, promo: { active: false }, history: [] };
+      MERCHANTS.push(card);
+    }
+    Object.assign(card, n, { server: true, source: 'record', registryLinked: true, brandColor: n.color, tiers: n.tiers || null,
+      memberNum: c.memberNum, promoOptIn: c.optIn, waiting: c.waiting, chain: c.chain, events: pvEvents(c.chain, c.record.mechanic),
+      history: [{ ts: new Date(c.joinedAt).getTime(), kind: 'joined', label: 'Joined ' + rec.name }] });
+    hydrateRecordCard(card);
+  });
+  saveSME(); renderLoyaltyScreen();
+}
+let pvSyncedAt = 0;
+async function pvSync(force) {
+  if (!PV.on || !PV.session() || (!force && Date.now() - pvSyncedAt < 15000)) return;
+  pvSyncedAt = Date.now();
+  try { pvApply(await PV.call('wallet')); } catch (e) { pvSyncedAt = 0; if (force) uiNotice(e.message); }
+}
+
+function pvEarnLine(r) {
+  return r.mechanic === 'points'
+    ? r.points.earnRate + ' point' + (r.points.earnRate === 1 ? '' : 's') + ' for every ' + r.currency + ' 1 you spend. ' + r.points.minRedeem.toLocaleString() + ' points is ' + smeMoney(r.currency, r.points.minRedeem * r.points.pointValue) + ' off.'
+    : r.stamps.target + ' stamps gets you ' + (r.stamps.reward || 'a reward') + '.';
+}
+function pvWait(t) { openSheet('<div role="status" style="padding:26px 0;text-align:center;font-size:12.5px;color:var(--text2)">' + escM(t) + '</div>'); }
+function pvSorry(msg, retry) {
+  openSheet(pvTitle('That didn’t work') + pvPara(msg) + '<button style="' + PV_BTN + '" id="pv-again">' + (retry ? 'Try again' : 'OK') + '</button>');
+  document.getElementById('pv-again').onclick = retry || closeSheet;
+}
+// One scan is enough: a receipt from a shop you haven't joined joins you
+// and collects in the same tap.
+async function pvOpen(link) {
+  const card = pvCard(link.bizNum);
+  if (card) { if (link.claim) return pvCollect(link); await pvSync(true); return openSMESheet(card); }
+  pvWait('Finding the shop…');
+  let r;
+  try { r = (await PV.call('programme', { bizNum: link.bizNum })).record; } catch (e) { return pvSorry(e.message, e.status ? null : () => pvOpen(link)); }
+  const w = r.bonuses && r.bonuses.welcome && r.bonuses.welcome.on && r.bonuses.welcome.amount;
+  openSheet(pvTitle(link.claim ? 'Collect your ' + (r.mechanic === 'points' ? 'points' : 'stamp') + ' from ' + r.name : r.name)
+    + '<div style="font-size:11px;color:var(--text3);margin-top:2px">' + escM([r.type, r.area].filter(Boolean).join(' · ')) + '</div>'
+    + pvPara(pvEarnLine(r)) + (w ? pvPara('Your first purchase adds ' + w + ' extra ' + (r.mechanic === 'points' ? 'points' : 'stamps') + '.') : '')
+    + '<button style="' + PV_BTN + '" id="pv-join">' + (link.claim ? 'Join and collect' : 'Join') + '</button>'
+    + '<div style="font-size:10px;color:var(--text3);line-height:1.6;margin-top:10px">No name, email or phone number needed. ' + escM(r.name) + ' sees a member number and your visits there, never who you are. Your membership is kept on Privilege’s server; everything else stays on this phone.</div>');
+  document.getElementById('pv-join').onclick = async () => {
+    pvWait('Making your card…');
+    try {
+      await PV.anonymous();
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+      pvApply(await PV.call('join', { bizNum: link.bizNum }));
+    } catch (e) { return pvSorry(e.message, () => pvOpen(link)); }
+    if (link.claim) return pvCollect(link);
+    openSMESheet(pvCard(link.bizNum));
+  };
+}
+async function pvCollect(link) {
+  pvWait('Checking your receipt…');
+  let r;
+  try { r = await PV.claim(link.claim); } catch (e) { return pvSorry(e.message, e.status === 400 ? null : () => pvCollect(link)); }
+  await pvSync(true);
+  const card = pvCard(link.bizNum), pts = card.mechanic === 'points', unit = n => n.toLocaleString() + (pts ? ' point' : ' stamp') + (n === 1 ? '' : 's');
+  if (r.status === 'refused') return pvSorry(r.reason);
+  // Shopify usually reports the sale within seconds, so look again shortly.
+  if (r.status === 'pending') [4000, 12000, 40000].forEach(ms => setTimeout(async () => {
+    if (!card.waiting) return;
+    pvSyncedAt = 0; await pvSync();
+    if (!card.waiting && document.getElementById('pv-pending')) openSMESheet(card);
+  }, ms));
+  const next = smeNextTier(card), have = pts ? card.pointsBalance : card.stampsEarned, goal = pts ? card.minRedeem : card.stampTotal;
+  const head = r.status === 'credited' ? '+' + unit(r.pts + r.bonusPts) : r.status === 'already_yours' ? 'You already have these' : 'Got your receipt';
+  openSheet(pvTitle(head)
+    + pvPara(r.status === 'credited' ? smeMoney(r.currency, r.spend) + ' at ' + card.name + (r.bonusPts ? ', including ' + unit(r.bonusPts) + ' bonus' : '') + '.'
+      : r.status === 'already_yours' ? 'This receipt is already on your ' + card.name + ' card.' : r.reason)
+    + '<div style="height:8px;border-radius:4px;background:var(--border);overflow:hidden;margin-top:16px"><div style="height:100%;border-radius:4px;background:var(--gold);width:' + Math.max(4, Math.min(100, have / (goal || 1) * 100)) + '%"></div></div>'
+    + pvPara(have >= goal ? 'You have enough for a reward: ' + card.reward + '.' : unit(goal - have) + ' to your next reward.')
+    + (next ? pvPara(next.remaining.toLocaleString() + ' more ' + (card.tierBasis === 'spend' ? card.currency : pts ? 'points' : 'stamps') + ' to reach ' + next.tier.name + '.') : '')
+    + '<button ' + (r.status === 'pending' ? 'id="pv-pending" ' : '') + 'style="' + PV_BTN + '" onclick="openSMESheet(pvCard(' + link.bizNum + '))">See my card</button>');
+}
+
+// ── The scanner ─────────────────────────────────────────────────────────
+let pvCam = null;
+function pvScanStop() { if (!pvCam) return; const c = pvCam; pvCam = null; if (c.stream) c.stream.getTracks().forEach(t => t.stop()); c.box.remove(); }
+async function pvReader() {
+  if ('BarcodeDetector' in window) {
+    try { if ((await BarcodeDetector.getSupportedFormats()).includes('qr_code')) { const d = new BarcodeDetector({ formats: ['qr_code'] }); return async cv => (await d.detect(cv)).map(x => x.rawValue)[0] || null; } } catch (e) {}
+  }
+  if (!window.jsQR) await new Promise((ok, no) => { const s = document.createElement('script'); s.src = '../jsqr.js'; s.onload = ok; s.onerror = no; document.head.appendChild(s); });
+  return async (cv, cx) => { const i = cx.getImageData(0, 0, cv.width, cv.height), r = jsQR(i.data, i.width, i.height, { inversionAttempts: 'dontInvert' }); return r ? r.data : null; };
+}
+async function pvScan() {
+  closeSheet(); pvScanStop();
+  const box = document.createElement('div');
+  box.style.cssText = 'position:fixed;inset:0;z-index:400;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center';
+  box.innerHTML = '<video playsinline muted style="width:100%;height:100%;object-fit:cover"></video>'
+    + '<div style="position:absolute;width:62vmin;height:62vmin;border:3px solid #C8A96E;border-radius:18px;pointer-events:none"></div>'
+    + '<div role="status" style="position:absolute;top:calc(28px + env(safe-area-inset-top));left:20px;right:20px;text-align:center;color:#fff;font-size:14px;line-height:1.5;text-shadow:0 1px 4px #000">Point at the QR on your receipt, or the shop’s join sign</div>'
+    + '<button style="position:absolute;bottom:calc(34px + env(safe-area-inset-bottom));padding:13px 34px;border:none;border-radius:24px;background:#fff;color:#0D1117;font-size:14px;font-weight:600;font-family:inherit">Cancel</button>';
+  document.body.appendChild(box);
+  const me = pvCam = { box, stream: null }, say = box.querySelector('[role=status]'), video = box.querySelector('video');
+  box.querySelector('button').onclick = pvScanStop;
+  let read;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 } } });
+    if (pvCam !== me) { stream.getTracks().forEach(t => t.stop()); return; }
+    me.stream = stream; video.srcObject = stream; await video.play();
+    read = await pvReader();
+  } catch (e) {
+    if (pvCam !== me) return;
+    pvScanStop();
+    return pvSorry('The camera isn’t available. Allow it in your phone’s settings for this app, or point your normal camera at the QR and tap the link.');
+  }
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
+  while (pvCam === me) {
+    if (video.videoWidth) {
+      const k = Math.min(1, 800 / Math.max(video.videoWidth, video.videoHeight));
+      cv.width = video.videoWidth * k; cv.height = video.videoHeight * k; cx.drawImage(video, 0, 0, cv.width, cv.height);
+      const t = await read(cv, cx).catch(() => null), link = t && pvLink(t);
+      if (pvCam !== me) return;
+      if (link) { pvScanStop(); return pvOpen(link); }
+      if (t) say.textContent = 'That QR isn’t from a Privilege shop. Look for “Scan to collect your points”.';
+    }
+    await new Promise(r => setTimeout(r, 180));
+  }
+}
+function pvBoot() {
+  if (!PV.on) return;
+  const sc = document.getElementById('sme-cards');
+  if (sc) {
+    const b = document.createElement('button');
+    b.id = 'pv-scan'; b.style.cssText = PV_BTN + ';margin:0 0 14px'; b.textContent = 'Scan a receipt or join a shop'; b.onclick = pvScan;
+    sc.parentNode.insertBefore(b, sc);
+  }
+  const go = () => { const l = pvLink(location.hash); if (!l) return false; hideOnboarding(); if (REWARDS_ONLY) Store.set('onboarded', 1); history.replaceState(null, '', location.pathname + location.search); if (!REWARDS_ONLY) navigate('loyalty'); pvOpen(l); return true; };
+  window.addEventListener('hashchange', go);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) pvScanStop(); else pvSync(); });
+  if (!go()) pvSync();
+}
+
+
+// Live cross-app refresh: both installed apps share this origin's storage,
+// and the browser fires 'storage' in every OTHER same-origin window on a
+// write — so a credit at the Business till updates an open Rewards wallet
+// the moment it lands. (The writing window never receives its own event.)
+window.addEventListener('storage', function(e){
+  if(!e || (e.key!=='privBizMembers_v1' && e.key!=='privBizRecord_v1')) return;
+  try{
+    if(typeof discoverPublishedRecord==='function') discoverPublishedRecord();
+    if(typeof renderLoyaltyScreen==='function') renderLoyaltyScreen();
+  }catch(_){}
+});
+
 // ── Manual membership cards — details exactly as entered, nothing added ──
 function loadManualCards(){ try{ return JSON.parse(localStorage.getItem('manualCards_v1')||'[]'); }catch(e){ return []; } }
 function saveManualCards(l){ try{ localStorage.setItem('manualCards_v1', JSON.stringify(l)); }catch(e){} }
 function escM(t){ return String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+// escA(): escM + single quotes — safe in text AND inside quoted attributes.
+function escA(t){ return escM(t).replace(/'/g,'&#39;'); }
+// normaliseRecordText(): what real pastes look like — WhatsApp smart
+// quotes, zero-width characters, code fences, NBSP. Normalise before
+// judging; honest errors after.
+function normaliseRecordText(txt){
+  return String(txt||'')
+    .replace(/[\u201C\u201D\u201E]/g,'"').replace(/[\u2018\u2019]/g,"'")
+    .replace(/[\u200B-\u200D\uFEFF]/g,'').replace(/\u00A0/g,' ')
+    .replace(/^\s*```(?:json)?/i,'').replace(/```\s*$/,'')
+    .trim();
+}
+function b64urlDecode(sIn){
+  try{
+    let x=String(sIn||'').replace(/-/g,'+').replace(/_/g,'/');
+    while(x.length%4) x+='=';
+    return decodeURIComponent(escape(atob(x)));
+  }catch(e){ return null; }
+}
+// recordFromHash(): PURE — '#r=…' → {rec}|{error}. The LINK transport:
+// shared storage is never assumed (two installed apps on one phone proved
+// isolated, 8 Jul 2026); the record arrives in the app's own address bar.
+function recordFromHash(hash){
+  const mt=/^#r=([A-Za-z0-9\-_]+)$/.exec(String(hash||''));
+  if(!mt) return {rec:null, error:null};
+  const txt=b64urlDecode(mt[1]);
+  if(txt==null) return {rec:null, error:'The link is damaged — ask the business to share it again.'};
+  let rec=null;
+  try{ rec=JSON.parse(normaliseRecordText(txt)); }
+  catch(e){ return {rec:null, error:'The link is damaged — ask the business to share it again.'}; }
+  const v=validateBizRecord(rec);
+  if(!v.ok) return {rec:null, error:v.errors.slice(0,3).join(' · ')};
+  return {rec, error:null};
+}
+function ingestRecordFromHash(){
+  const r=recordFromHash(location.hash);
+  if(!r.rec && !r.error) return;
+  try{ history.replaceState(null,'',location.pathname+location.search); }catch(e){}
+  if(r.error){ uiNotice(r.error); return; }
+  const rec=r.rec;
+  const dup=MERCHANTS.find(x=>x.bizNum===rec.bizNum);
+  if(dup){ uiNotice('Business № '+rec.bizNum+' is already in your wallet as "'+dup.name+'".'); return; }
+  if(!NEARBY_MERCHANTS.some(x=>x.bizNum===rec.bizNum)) NEARBY_MERCHANTS.unshift(recordToNearby(rec));
+  uiNotice(rec.name+' is ready — tap Join.');
+  openAddCardSheet('sme');
+}
 function renderManualCards(){
   const sec=document.getElementById('manual-section'), box=document.getElementById('manual-cards');
   if(!sec||!box) return;
@@ -1104,8 +1401,8 @@ function uiNotice(message, label){
   ov.style.cssText = 'position:fixed;inset:0;z-index:300;background:rgba(13,17,23,.45);display:flex;align-items:center;justify-content:center;padding:28px;-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)';
   const box = document.createElement('div');
   box.style.cssText = 'background:var(--surface);border:0.5px solid var(--border2);border-radius:16px;padding:18px;max-width:300px;width:100%;box-shadow:0 24px 60px rgba(0,0,0,.25)';
-  box.innerHTML = '<div style="font-size:13px;color:var(--text);line-height:1.55;margin-bottom:14px">' + message + '</div>'
-    + '<button class="uin-ok" style="width:100%;padding:10px;background:var(--gold);border:none;border-radius:9px;font-size:12px;font-weight:600;color:#0D1117;cursor:pointer;font-family:inherit">' + (label||'OK') + '</button>';
+  box.innerHTML = '<div style="font-size:13px;color:var(--text);line-height:1.55;margin-bottom:14px">' + escM(message) + '</div>'
+    + '<button class="uin-ok" style="width:100%;padding:10px;background:var(--gold);border:none;border-radius:9px;font-size:12px;font-weight:600;color:#0D1117;cursor:pointer;font-family:inherit">' + escM(label||'OK') + '</button>';
   ov.appendChild(box);
   document.body.appendChild(ov);
   const close = () => ov.remove();
@@ -1172,7 +1469,7 @@ function renderProfile(){
     section('Your cards ('+cards.length+')', walletHtml)
     + section('Perks you value', valuedHtml)
     + section('What matters most', prioHtml)
-    + section('Privacy', '<div style="font-size:10px;color:var(--text2);line-height:1.6">Everything you enter — cards, spend, preferences — stays on this device. <span style="color:var(--text3)">(Build 2026-06-23b)</span> Privilege never sends your financial data anywhere. Bank perk data is verified from each bank\'s own published terms.</div>')
+    + section('Privacy', '<div style="font-size:10px;color:var(--text2);line-height:1.6">Everything you enter — cards, spend, preferences — stays on this device, except memberships of independent shops you join: those are kept on Privilege’s server under a number, with no name. <span style="color:var(--text3)">(Build 2026-06-23b)</span> Privilege never sends your financial data anywhere. Bank perk data is verified from each bank\'s own published terms.</div>')
     + '<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">'
       + '<span onclick="resetDemoData()" style="cursor:pointer;font-size:10px;color:var(--text3);border:0.5px solid var(--border2);border-radius:6px;padding:6px 12px">↺ Reset demo data</span>'
       + '<span onclick="navigate(\'admin\')" style="cursor:pointer;font-size:10px;color:var(--text3);border:0.5px solid var(--border2);border-radius:6px;padding:6px 12px;opacity:.6">⚙ Maintenance</span>'
@@ -1447,7 +1744,7 @@ function obInput(id,label,placeholder,hint,type){
     + '</div>';
 }
 const OB_PRIVACY='<div style="display:flex;gap:8px;align-items:flex-start;background:var(--gold-bg);border:0.5px solid rgba(200,169,110,.25);border-radius:10px;padding:10px 12px;margin-bottom:16px">'
-  + '<span style="font-size:13px">🔒</span><span style="font-size:10px;color:var(--text2);line-height:1.55">Your privacy is our first concern. Everything stays on this device. The more you share, the more precisely we can map your privileges — but we do not need any of it, and Privilege works even if we cannot identify you at all.</span></div>';
+  + '<span style="font-size:13px">🔒</span><span style="font-size:10px;color:var(--text2);line-height:1.55">Your privacy is our first concern. Your cards and documents stay on this device; only a shop membership you choose to join is kept online, under a number. The more you share, the more precisely we can map your privileges — but we do not need any of it, and Privilege works even if we cannot identify you at all.</span></div>';
 
 function obSaveProfile(fields){
   fields.forEach(f=>{
@@ -5290,7 +5587,7 @@ function saveSME(){ Store.set('smeCards_v1', { joined: MERCHANTS }); }
 // ── Merchant-record ingest: publish ⇒ listed ─────────────────────────────
 // The dashboard's published record (privBizRecord_v1) IS the directory
 // entry — no separate onboarding. Same-origin (this browser) it appears
-// automatically; from another device the record JSON is pasted in. Nothing
+// automatically; from another device the shared record is pasted in. Nothing
 // here assumes AED or the UAE: the record carries country and currency.
 
 // The consumer's platform identity — the mirror of the business №.
@@ -5351,10 +5648,10 @@ function mapRecordTemplate(t){
 function recordToNearby(rec){
   const isPts=rec.mechanic==='points';
   const entry={
-    bizNum:rec.bizNum, name:rec.name, type:rec.bizType||'Independent business', area:rec.area||'',
-    country:rec.country, currency:rec.currency,
-    emoji:SME_TYPE_EMOJI[rec.bizType]||'🏬',
-    color:(rec.brand&&rec.brand.colour)||'#1a3a4a',
+    bizNum:rec.bizNum, name:escA(rec.name), type:escA(rec.bizType||rec.type||'Independent business'), area:escA(rec.area||''),
+    country:escA(rec.country), currency:escA(rec.currency),
+    emoji:SME_TYPE_EMOJI[rec.bizType||rec.type]||'🏬',
+    color:(/^#[0-9a-f]{6}$/i.exec((rec.brand&&(rec.brand.colour||rec.brand.color))||'')||['#1a3a4a'])[0],
     template:mapRecordTemplate(rec.brand&&rec.brand.template),
     mechanic:rec.mechanic, source:'record', demo:false,
     tierBasis:rec.tierBasis||null, perksMode:rec.tierPerksMode||'cumulative',
@@ -5364,15 +5661,15 @@ function recordToNearby(rec){
   if(isPts){
     entry.earnRate=rec.points.earnRate; entry.pointValue=rec.points.pointValue; entry.minRedeem=rec.points.minRedeem;
     const nCats=(rec.points.categories||[]).length;
-    entry.categories=rec.points.categories||[];
+    entry.categories=(rec.points.categories||[]).map(c=>({name:escA(c&&c.name), rate:c&&c.rate}));
     entry.expiryMonths=rec.points.expiryMonths;
     entry.earnNote=rec.points.earnRate+' pt per '+rec.currency+' 1'+(nCats?(' · '+nCats+' category rate'+(nCats===1?'':'s')):'');
     entry.reward=smeMoney(rec.currency, rec.points.minRedeem*rec.points.pointValue)+' off — money-off only, never a catalogue';
   } else {
-    entry.stampTotal=rec.stamps.target; entry.reward=rec.stamps.reward||'';
+    entry.stampTotal=rec.stamps.target; entry.reward=escA(rec.stamps.reward||'');
   }
   if(rec.tiersEnabled&&Array.isArray(rec.tiers)&&rec.tiers.length){
-    entry.tiers=rec.tiers.map((t,i)=>({name:t.name, emoji:t.emoji||'⭐', color:SME_TIER_COLORS[i]||'#C8A96E', at:t.at, perks:Array.isArray(t.perks)?t.perks.slice():[]}));
+    entry.tiers=rec.tiers.map((t,i)=>({name:escA(t.name), emoji:escA(t.emoji||'⭐'), color:SME_TIER_COLORS[i]||'#C8A96E', at:t.at, perks:Array.isArray(t.perks)?t.perks.map(escA):[]}));
   }
   return entry;
 }
@@ -5389,13 +5686,21 @@ function discoverPublishedRecord(){
 
 function ingestBizRecordText(){
   const ta=document.getElementById('biz-record-paste');
-  const txt=(ta&&ta.value||'').trim();
-  if(!txt){ uiNotice('Paste the record JSON from the merchant dashboard first.'); return; }
+  const txt=normaliseRecordText(ta&&ta.value);
+  if(!txt){ uiNotice('Paste the business record first — in the merchant app it is under Share record (go-live screen or Settings).'); return; }
   let rec=null;
-  try{ rec=JSON.parse(txt); }catch(e){ uiNotice('That is not valid JSON — copy the full record from the dashboard (Go live → record).'); return; }
+  try{ rec=JSON.parse(txt); }
+  catch(e){
+    uiNotice(/^[\[{]/.test(txt)
+      ? 'The record looks cut off — ask the business to Share record again, and paste all of it.'
+      : 'That does not look like a business record — ask the business to use Share record in their Privilege app.');
+    return;
+  }
+  if(Array.isArray(rec)){ uiNotice('That is the MEMBERS list, not the business record — in the dashboard use Settings → Copy record (not Copy members).'); return; }
   const v=validateBizRecord(rec);
-  if(!v.ok){ uiNotice(v.errors[0]); return; }
-  if(MERCHANTS.some(m=>m.bizNum===rec.bizNum)){ uiNotice(rec.name+' is already in your wallet.'); return; }
+  if(!v.ok){ uiNotice(v.errors.slice(0,3).join(' · ')); return; }
+  const dup=MERCHANTS.find(m=>m.bizNum===rec.bizNum);
+  if(dup){ uiNotice('Business № '+rec.bizNum+' is already in your wallet as "'+dup.name+'" — numbers are unique; if this is a different business, its № must differ.'); return; }
   if(!NEARBY_MERCHANTS.some(m=>m.bizNum===rec.bizNum)) NEARBY_MERCHANTS.unshift(recordToNearby(rec));
   uiNotice(rec.name+' added to Independent businesses — tap Join.');
   openAddCardSheet('sme');
@@ -5418,27 +5723,38 @@ function smeWinEvents(ev, win){
 }
 function hydrateRecordCard(card){
   if(!card.registryLinked||card.memberNum==null) return;
-  let member=null;
-  try{ const list=JSON.parse(localStorage.getItem('privBizMembers_v1')||'[]'); member=list.find(x=>x.memberNo===card.memberNum)||null; }catch(e){}
+  let member=card.server?{events:card.events||[]}:null;
+  if(!member) try{ const list=JSON.parse(localStorage.getItem('privBizMembers_v1')||'[]'); member=list.find(x=>x.memberNo===card.memberNum)||null; }catch(e){}
   if(!member) return;
   const ev=member.events||[];
   const winEv=smeWinEvents(ev, card.qualWindow||'rolling12');
   if(card.mechanic==='points'){
     card.pointsBalance=smeLedgerBalance(ev);
-    card.lifetimePoints=ev.reduce((s,e)=>(e.type==='earn'||e.type==='bonus')?s+e.pts:s,0);
-    if(card.tierBasis==='spend') card.lifetimeSpend=winEv.reduce((s,e)=>(e.type==='earn'&&e.spend)?s+e.spend:s,0);
+    // Qualification uses the SAME window for both bases — the merchant
+    // contract's qualWindow governs points-basis tiers too.
+    card.lifetimePoints=winEv.reduce((s,e)=>(e.type==='earn'||e.type==='bonus'||e.type==='adjust')?s+e.pts:s,0);
+    if(card.tierBasis==='spend') card.lifetimeSpend=winEv.reduce((s,e)=>((e.type==='earn'||e.type==='adjust')&&e.spend)?s+e.spend:s,0);
   } else {
     card.stampsEarned=smeStampNet(ev);
     card.lifetimeStamps=winEv.reduce((s,e)=>e.type==='stamp'?s+e.count:s,0);
   }
-  // The Activity list mirrors the chain — every number traceable.
+  // The Activity list mirrors the chain — every number traceable, and
+  // every number says where it came from and who entered it: liability
+  // follows source (doc 48), made visible to the member.
+  const srcTag=e=>{
+    const sv=e.source||'till';
+    const nm=sv==='till'?'till':sv==='receipt-qr'?'receipt':sv==='bank-feed'?'bank':(sv.indexOf('pos:')===0?sv.slice(4):sv);
+    return ' · '+nm+(e.by?' · '+e.by:'');
+  };
   const derived=ev.slice(-6).reverse().map(e=>{
     const ts=e.at?new Date(e.at).getTime():Date.now();
-    if(e.type==='earn') return {ts, kind:'points', label:'+'+e.pts+' pts on '+smeMoney(card.currency,e.spend||0)+(e.category?' · '+e.category:'')+' · till'};
-    if(e.type==='bonus') return {ts, kind:'points', label:'+'+e.pts+' pts '+(e.reason==='welcome'?'welcome bonus':'bonus day')+' · till'};
-    if(e.type==='redeem') return {ts, kind:'redeem', label:'Redeemed '+e.pts+' pts ('+smeMoney(card.currency,e.value||0)+') · till'};
-    if(e.type==='stamp') return {ts, kind:'stamp', label:'+'+e.count+' stamp'+(e.count===1?'':'s')+' · till'};
-    if(e.type==='stampRedeem') return {ts, kind:'redeem', label:'Reward redeemed · till'};
+    if(e.type==='earn') return {ts, kind:'points', label:'+'+e.pts+' pts on '+smeMoney(card.currency,e.spend||0)+(e.category?' · '+e.category:'')+srcTag(e)};
+    if(e.type==='bonus') return {ts, kind:'points', label:'+'+e.pts+' pts '+(e.reason==='welcome'?'welcome bonus':'bonus day')+srcTag(e)};
+    if(e.type==='redeem') return {ts, kind:'redeem', label:'Redeemed '+e.pts+' pts ('+smeMoney(card.currency,e.value||0)+')'+srcTag(e)};
+    if(e.type==='adjust') return {ts, kind:'points', label:'Refund · '+e.pts+' pts'+srcTag(e)};
+    if(e.refund) return {ts, kind:'stamp', label:'Refund · '+e.count+' stamp'+srcTag(e)};
+    if(e.type==='stamp') return {ts, kind:'stamp', label:'+'+e.count+' stamp'+(e.count===1?'':'s')+srcTag(e)};
+    if(e.type==='stampRedeem') return {ts, kind:'redeem', label:'Reward redeemed'+srcTag(e)};
     return {ts, kind:'note', label:e.type};
   });
   const root=(card.history||[]).filter(h=>h.kind==='joined');
@@ -5475,8 +5791,8 @@ async function smeVerifyChain(chain){
 }
 async function smeVerifyLedger(id){
   const c=smeById(id); if(!c||!c.registryLinked||c.memberNum==null) return;
-  let member=null;
-  try{ const list=JSON.parse(localStorage.getItem('privBizMembers_v1')||'[]'); member=list.find(x=>x.memberNo===c.memberNum)||null; }catch(e){}
+  let member=c.server?{events:c.chain||[]}:null;
+  if(!member) try{ const list=JSON.parse(localStorage.getItem('privBizMembers_v1')||'[]'); member=list.find(x=>x.memberNo===c.memberNum)||null; }catch(e){}
   const ev=(member&&member.events)||[];
   if(!ev.length){ uiNotice('No events yet — the chain starts with your first credit at the till.'); return; }
   try{
@@ -5520,14 +5836,14 @@ function smeForeignTag(m){
 // (a dashboard option); windowed retention needs the shared backend.
 function smeTierFor(card){
   if(!card || !Array.isArray(card.tiers) || !card.tiers.length) return null;
-  const life=card.mechanic==='points'?(card.lifetimePoints||0):(card.lifetimeStamps||0);
+  const life=card.tierBasis==='spend'?(card.lifetimeSpend||0):card.mechanic==='points'?(card.lifetimePoints||0):(card.lifetimeStamps||0);
   let cur=null;
   card.tiers.forEach(t=>{ if(life>=t.at && (!cur||t.at>=cur.at)) cur=t; });
   return cur;
 }
 function smeNextTier(card){
   if(!card || !Array.isArray(card.tiers) || !card.tiers.length) return null;
-  const life=card.mechanic==='points'?(card.lifetimePoints||0):(card.lifetimeStamps||0);
+  const life=card.tierBasis==='spend'?(card.lifetimeSpend||0):card.mechanic==='points'?(card.lifetimePoints||0):(card.lifetimeStamps||0);
   const nxt=card.tiers.filter(t=>t.at>life).sort((a,b)=>a.at-b.at)[0];
   return nxt?{tier:nxt,remaining:nxt.at-life}:null;
 }
@@ -5598,6 +5914,7 @@ function smeRedeem(id){
 function toggleSMEPromo(id){
   const c=smeById(id); if(!c) return;
   c.promoOptIn=!c.promoOptIn;
+  if(c.server) PV.call('optin',{bizNum:c.bizNum,on:c.promoOptIn}).catch(e=>{ c.promoOptIn=!c.promoOptIn; saveSME(); openSMESheet(c); uiNotice(e.message); });
   saveSME(); renderLoyaltyScreen(); openSMESheet(c);
 }
 
@@ -5774,9 +6091,9 @@ function drawSMEBack(container, merchant){
     </div>
     <div>
       <div class="back-qr-area">
-        ${drawQRSVG(28)}
+        ${merchant.server?'':drawQRSVG(28)}
         <div style="flex:1">
-          <div class="back-qr-label">Scan to collect points</div>
+          <div class="back-qr-label">${merchant.server?'Your member number':'Scan to collect points'}</div>
           <div class="back-member-display">${memberStr}</div>
         </div>
         <div style="text-align:right">
@@ -5800,9 +6117,9 @@ function drawSMEBack(container, merchant){
     <div class="stamps-grid" id="stamps-${merchant.id}" style="gap:${cols>8?'4px':'6px'}"></div>
     <div>
       <div class="back-qr-area">
-        ${drawQRSVG(28)}
+        ${merchant.server?'':drawQRSVG(28)}
         <div style="flex:1">
-          <div class="back-qr-label">Scan to collect a stamp</div>
+          <div class="back-qr-label">${merchant.server?'Your member number':'Scan to collect a stamp'}</div>
           <div class="back-member-display">${memberStr}</div>
         </div>
         <div style="text-align:right">
@@ -6211,7 +6528,7 @@ function renderLoyaltyScreen(){
     const d=document.createElement('div');
     d.className='nearby-card';
     const mechLine = m.mechanic==='points' ? `${m.earnNote||'points on spend'} → ${m.reward}` : `${m.stampTotal} stamps → ${m.reward}`;
-    d.innerHTML=`<div class="nearby-logo" style="background:${m.color}22">${m.emoji}</div><div style="flex:1"><div class="nearby-name">${m.name}${m.demo?' <span style="font-size:8px;color:var(--text3);font-weight:400">· demo</span>':(m.source==='record'?' <span style="font-size:8px;color:var(--gold);font-weight:400">· published here</span>':'')}</div><div class="nearby-sub">${m.type}${m.area?' · '+m.area:''}${smeForeignTag(m)} · ${mechLine}</div></div><button class="nearby-join" onclick="event.stopPropagation();joinMerchant(${m.bizNum})">Join ↗</button>`;
+    d.innerHTML=`<div class="nearby-logo" style="background:${m.color}22">${m.emoji}</div><div style="flex:1"><div class="nearby-name">${escM(m.name)}${m.demo?' <span style="font-size:8px;color:var(--text3);font-weight:400">· demo</span>':(m.source==='record'?' <span style="font-size:8px;color:var(--gold);font-weight:400">· published here</span>':'')}</div><div class="nearby-sub">${escM(m.type)}${m.area?' · '+escM(m.area):''}${smeForeignTag(m)} · ${mechLine}</div></div><button class="nearby-join" onclick="event.stopPropagation();joinMerchant(${m.bizNum})">Join ↗</button>`;
     nc.appendChild(d);
   });
   renderManualCards();
@@ -9312,14 +9629,14 @@ function showCardsForCategory(category){
       if(list) NEARBY_MERCHANTS.forEach(m=>{
         const d=document.createElement('div');
         d.className='nearby-card';
-        d.innerHTML=`<div class="nearby-logo" style="background:${m.color}22">${m.emoji}</div><div style="flex:1"><div class="nearby-name">${m.name}${m.demo?' <span style="font-size:8px;color:var(--text3);font-weight:400">· demo</span>':(m.source==='record'?' <span style="font-size:8px;color:var(--gold);font-weight:400">· published here</span>':'')}</div><div class="nearby-sub">${m.type}${m.area?' · '+m.area:''}${smeForeignTag(m)}</div></div><button class="nearby-join" onclick="joinMerchant(${m.bizNum})">Join ↗</button>`;
+        d.innerHTML=`<div class="nearby-logo" style="background:${m.color}22">${m.emoji}</div><div style="flex:1"><div class="nearby-name">${escM(m.name)}${m.demo?' <span style="font-size:8px;color:var(--text3);font-weight:400">· demo</span>':(m.source==='record'?' <span style="font-size:8px;color:var(--gold);font-weight:400">· published here</span>':'')}</div><div class="nearby-sub">${escM(m.type)}${m.area?' · '+escM(m.area):''}${smeForeignTag(m)}</div></div><button class="nearby-join" onclick="joinMerchant(${m.bizNum})">Join ↗</button>`;
         list.appendChild(d);
       });
       if(list){
         const pb=document.createElement('div');
         pb.style.cssText='margin-top:10px';
-        pb.innerHTML=`<div style="font-size:10px;color:var(--text3);margin-bottom:6px">Have a business record? In the merchant dashboard: Go live → copy the record JSON.</div>
-          <textarea id="biz-record-paste" placeholder='{"recordVersion":1, "name":"…", …}' style="width:100%;height:64px;background:var(--surface);border:0.5px solid var(--border2);border-radius:9px;color:var(--text);font-size:10px;padding:8px;font-family:ui-monospace,monospace;resize:none"></textarea>
+        pb.innerHTML=`<div style="font-size:10px;color:var(--text3);margin-bottom:6px">Was this business shared with you? If it came as a link, just tap the link — it opens here by itself. Otherwise paste the record below (merchants: Share record, on the go-live screen and in Settings).</div>
+          <textarea id="biz-record-paste" placeholder="Paste the business record here" style="width:100%;height:64px;background:var(--surface);border:0.5px solid var(--border2);border-radius:9px;color:var(--text);font-size:10px;padding:8px;font-family:ui-monospace,monospace;resize:none"></textarea>
           <button onclick="ingestBizRecordText()" style="margin-top:7px;width:100%;padding:10px;background:var(--gold-bg);border:0.5px solid rgba(200,169,110,.3);border-radius:9px;font-size:11.5px;font-weight:600;color:var(--gold);cursor:pointer;font-family:inherit">Add business from record</button>`;
         list.appendChild(pb);
       }
@@ -9773,14 +10090,16 @@ function openSMESheet(merchant){
     </div>`:'';
   const termsLine = merchant.source==='record' ? `<div style="font-size:9.5px;color:var(--text3);margin:-4px 0 10px">Programme terms v${merchant.termsVersion||1} · changes forward-only, earned value kept${isPts?` · min redeem ${(merchant.minRedeem||0).toLocaleString()} pts · points expire ${merchant.expiryMonths?merchant.expiryMonths+' months after inactivity':'never'}`:''}</div>`:'';
   const ready=smeRewardReady(merchant);
-  const redeemBtn=ready?`<button onclick="smeRedeem(${merchant.id})" style="width:100%;padding:12px;background:var(--gold);border:none;border-radius:10px;font-size:13px;font-weight:600;color:#0D1117;cursor:pointer;font-family:inherit;margin-bottom:10px">✦ Redeem at the till — ${merchant.reward||'your reward'}</button>`:'';
+  const redeemBtn=ready&&merchant.server?`<div style="padding:11px 12px;background:var(--gold-bg);border-radius:10px;font-size:11.5px;color:var(--text);line-height:1.55;margin-bottom:10px"><b>Reward ready:</b> ${merchant.reward||'your reward'}. Redeeming at the till opens soon; your balance is safe until then.</div>`:ready?`<button onclick="smeRedeem(${merchant.id})" style="width:100%;padding:12px;background:var(--gold);border:none;border-radius:10px;font-size:13px;font-weight:600;color:#0D1117;cursor:pointer;font-family:inherit;margin-bottom:10px">✦ Redeem at the till — ${merchant.reward||'your reward'}</button>`:'';
   // The till is the ONLY place value is created. Demo businesses expose a
   // clearly-labelled simulator so the loop can be exercised end-to-end; real
   // businesses state honestly that live crediting arrives with their link.
-  const till = merchant.demo
+  const till = merchant.server
+    ? `<div style="font-size:10.5px;color:var(--text3);line-height:1.6;margin-bottom:10px">${merchant.waiting?`${merchant.waiting} receipt${merchant.waiting===1?' is':'s are'} waiting for the shop’s till to confirm. It lands here by itself. `:''}Scan the QR on your receipt after each purchase to collect.</div>`
+    : merchant.demo
     ? `<div style="background:var(--surface);border:0.5px dashed var(--border2);border-radius:10px;padding:11px 12px;margin-bottom:10px">
         <div style="font-size:9px;color:var(--gold);text-transform:uppercase;letter-spacing:.6px;margin-bottom:4px">Demo till</div>
-        <div style="font-size:10.5px;color:var(--text3);line-height:1.55;margin-bottom:9px">${merchant.name} is a sample business — simulate visits to try the loyalty loop. Every credit below is logged as demo; real cards credit only at the merchant till.</div>
+        <div style="font-size:10.5px;color:var(--text3);line-height:1.55;margin-bottom:9px">${escM(merchant.name)} is a sample business — simulate visits to try the loyalty loop. Every credit below is logged as demo; real cards credit only at the merchant till.</div>
         ${isPts
           ? `<div style="display:flex;gap:6px">${[25,60,120].map(a=>`<button onclick="smeCollect(${merchant.id},${a},'demo')" style="flex:1;padding:9px 4px;background:var(--gold-bg);border:0.5px solid rgba(200,169,110,.3);border-radius:8px;font-size:10.5px;font-weight:600;color:var(--gold);cursor:pointer;font-family:inherit">Spend ${smeMoney(merchant.currency,a)}</button>`).join('')}</div>`
           : `<button onclick="smeCollect(${merchant.id},0,'demo')" style="width:100%;padding:10px;background:var(--gold-bg);border:0.5px solid rgba(200,169,110,.3);border-radius:8px;font-size:11.5px;font-weight:600;color:var(--gold);cursor:pointer;font-family:inherit">Simulate a visit — collect 1 stamp</button>`}
@@ -9789,17 +10108,17 @@ function openSMESheet(merchant){
       ? `<div style="font-size:10.5px;color:var(--text3);line-height:1.6;margin-bottom:10px">${merchant.registryLinked
           ? 'This device also runs the till — credits post here the moment the merchant records your visit. Reopen this card to refresh.'
           : (isPts?'Points credit':'Stamps are collected')+' at the till, against member № on the back. Cross-device sync arrives with the backend; until then this card shows the programme honestly at zero.'}</div>`
-      : `<div style="font-size:10.5px;color:var(--text3);line-height:1.6;margin-bottom:10px">${isPts?'Points credit':'Stamps are collected'} at the till — the business scans the QR on the back of this card. Live crediting arrives when ${merchant.name} links its dashboard to Privilege.</div>`;
+      : `<div style="font-size:10.5px;color:var(--text3);line-height:1.6;margin-bottom:10px">${isPts?'Points credit':'Stamps are collected'} at the till — the business scans the QR on the back of this card. Live crediting arrives when ${escM(merchant.name)} links its dashboard to Privilege.</div>`;
   // Activity: every number on the card is traceable to an entry here.
   const hist=(merchant.history||[]).slice(0,4);
   const histHTML=hist.length?`
     <div style="margin-bottom:10px">
       <div style="font-size:9px;color:var(--text3);text-transform:uppercase;letter-spacing:.6px;margin-bottom:5px">Activity</div>
-      ${hist.map(h=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:0.5px solid var(--border)"><span style="font-size:10.5px;color:var(--text2)">${h.label}</span><span style="font-size:9.5px;color:var(--text3);flex-shrink:0">${smeWhen(h.ts)}</span></div>`).join('')}
+      ${hist.map(h=>`<div style="display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:0.5px solid var(--border)"><span style="font-size:10.5px;color:var(--text2)">${escM(h.label)}</span><span style="font-size:9.5px;color:var(--text3);flex-shrink:0">${smeWhen(h.ts)}</span></div>`).join('')}
     </div>`:'';
   const html=`
     ${promo}
-    <div class="flip-hint">Tap card to see ${isPts?'points':'stamps'} & QR</div>
+    <div class="flip-hint">Tap card to see ${isPts?'points':'stamps'}${merchant.server?'':' & QR'}</div>
     <div class="flip-scene" onclick="flipCard('flip-${merchant.id}')">
       <div class="flip-card" id="flip-${merchant.id}">
         <div class="flip-face">
@@ -9822,13 +10141,13 @@ function openSMESheet(merchant){
     ${histHTML}
     <div class="notif-toggle-row">
       <div class="nt-txt">
-        <div class="nt-title">Promotions from ${merchant.name}</div>
+        <div class="nt-title">Promotions from ${escM(merchant.name)}</div>
         <div class="nt-sub">${merchant.promoOptIn?'On — offers show here and in your wallet':'Off — tap to receive offers'}</div>
       </div>
       <button class="nt-toggle${merchant.promoOptIn?' on':''}" onclick="toggleSMEPromo(${merchant.id})" aria-label="Toggle promotions"></button>
     </div>
-    <div class="adv-link-row" onclick="advisorFromCard('${merchant.name}')">
-      <div class="adv-link-txt">Visiting ${merchant.name}? See the privileges you hold there, alongside your loyalty card.</div>
+    <div class="adv-link-row" onclick="advisorFromCard('${escA(merchant.name)}')">
+      <div class="adv-link-txt">Visiting ${escM(merchant.name)}? See the privileges you hold there, alongside your loyalty card.</div>
       <button class="adv-link-btn">Ask advisor ↗</button>
     </div>`;
   openSheet(html);
@@ -9920,7 +10239,7 @@ function joinMerchant(bizNum){
   saveSME();
   closeSheet();
   renderLoyaltyScreen();
-  uiNotice('Joined '+m.name+' — your card is now under Independent businesses, starting at '
+  if(m.source!=='record') uiNotice('Joined '+m.name+' — your card is now under Independent businesses, starting at '
     +(card.mechanic==='points' ? '0 points ('+ (card.earnNote||'earn on spend') +').'
                                : '0 of '+card.stampTotal+' stamps.'));
 }
@@ -13484,7 +13803,7 @@ if (!Store.get('onboarded', null)) {
 }
 
 </script>
-<script>applyRewardsMode();</script>
+<script>applyRewardsMode();ingestRecordFromHash();pvBoot();</script>
 <script>
 // Service worker: registered only over http(s); file:// stays clean.
 if (location.protocol.indexOf('http') === 0 && 'serviceWorker' in navigator) {
