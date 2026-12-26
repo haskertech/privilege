@@ -1102,14 +1102,17 @@ const pvPara = t => '<div style="font-size:12px;color:var(--text2);line-height:1
 const pvCard = n => MERCHANTS.find(m => m.server && m.bizNum === n) || null;
 
 // pvLink(): PURE. A till QR says #j=<shop>; a receipt says
-// #c=<shop>|<order>|<total>|<time rung up>. Anything else is not ours.
+// #c=<shop>|<order>|<total>|<time rung up>; a saved link says #r=<recovery
+// code>. Anything else is not ours.
 function pvLink(textIn) {
   let h = String(textIn || ''); const at = h.indexOf('#');
   if (at < 0) return null;
   if (at > 0) { try { const u = new URL(h); if (!/\/(rewards|app)\/(index\.html)?$/.test(u.pathname)) return null; } catch (e) { return null; } }
   h = h.slice(at + 1);
   try { h = decodeURIComponent(h); } catch (e) { return null; }
-  let m = /^j=(\d{1,12})$/.exec(h);
+  let m = /^r=([0-9A-Za-z-]{16,24})$/.exec(h);
+  if (m) return { restore: m[1] };
+  m = /^j=(\d{1,12})$/.exec(h);
   if (m) return { bizNum: Number(m[1]) };
   m = /^c=(\d{1,12})\|#?([^|]{1,40})\|([^|]{1,24})\|([^|]{10,40})$/.exec(h);
   if (!m) return null;
@@ -1135,6 +1138,7 @@ const pvAmp = v => typeof v === 'string' ? v.replace(/&amp;/g, '&') : Array.isAr
 // kept, so an open sheet and the saved order survive a refresh.
 function pvApply(d) {
   if (d.memberNo) Store.set('privilegeNo_v1', { no: d.memberNo, assignedAt: new Date().toISOString(), deviceAssigned: false });
+  if ('saved' in d) Store.set('pvSaved_v1', d.saved && Store.get('pvSaved_v1', true));   // a code made but never saved still nags
   d.cards.forEach(c => {
     const rec = pvPlain(c.record), n = pvAmp(recordToNearby(rec));
     let card = pvCard(c.record.bizNum);
@@ -1148,7 +1152,7 @@ function pvApply(d) {
       history: [{ ts: new Date(c.joinedAt).getTime(), kind: 'joined', label: 'Joined ' + rec.name }] });
     hydrateRecordCard(card);
   });
-  saveSME(); renderLoyaltyScreen();
+  saveSME(); renderLoyaltyScreen(); pvSafeStrip();
 }
 let pvSyncedAt = 0;
 async function pvSync(force) {
@@ -1170,6 +1174,7 @@ function pvSorry(msg, retry) {
 // One scan is enough: a receipt from a shop you haven't joined joins you
 // and collects in the same tap.
 async function pvOpen(link) {
+  if (link.restore) return pvRestore(link.restore);
   const card = pvCard(link.bizNum);
   if (card) { if (link.claim) return pvCollect(link); await pvSync(true); return openSMESheet(card); }
   pvWait('Finding the shop…');
@@ -1268,6 +1273,7 @@ function pvBoot() {
     const b = document.createElement('button');
     b.id = 'pv-scan'; b.style.cssText = PV_BTN + ';margin:0 0 14px'; b.textContent = 'Scan a receipt or join a shop'; b.onclick = pvScan;
     sc.parentNode.insertBefore(b, sc);
+    const s = document.createElement('div'); s.id = 'pv-safe'; sc.parentNode.insertBefore(s, sc.nextSibling); pvSafeStrip();
   }
   const go = () => { const l = pvLink(location.hash); if (!l) return false; hideOnboarding(); if (REWARDS_ONLY) Store.set('onboarded', 1); history.replaceState(null, '', location.pathname + location.search); if (!REWARDS_ONLY) navigate('loyalty'); pvOpen(l); return true; };
   window.addEventListener('hashchange', go);
@@ -1324,6 +1330,63 @@ async function pvRedeemCode(c, pts) {
     if (s.status === 'expired') return pvSorry('That code has run out. Nothing has left your card.', () => pvRedeemCode(c, pts));
     if (s.status !== 'open') return closeSheet();
   }
+}
+
+// ── A lost phone ────────────────────────────────────────────────────────
+// Nobody's name or email is on the card, so a code is the only way back.
+const PV_LINE = 'width:100%;text-align:left;background:none;border:none;padding:4px 0 10px;font-family:inherit;font-size:11.5px;color:var(--text2);cursor:pointer;text-decoration:underline';
+function pvSafeStrip() {
+  const el = document.getElementById('pv-safe'); if (!el) return;
+  const cards = MERCHANTS.filter(m => m.server), got = cards.some(c => (c.chain || []).length);
+  if (!cards.length) el.innerHTML = '<button style="' + PV_LINE + '" onclick="pvRestore()">Got a new phone? Get your points back</button>';
+  else if (Store.get('pvSaved_v1', false)) el.innerHTML = '<button style="' + PV_LINE + '" onclick="pvSafe()">Your points are backed up. Lost the code?</button>';
+  else {
+    const done = got ? 2 : 1;
+    el.innerHTML = '<button onclick="pvSafe()" style="width:100%;text-align:left;background:var(--gold-bg);border:none;border-radius:12px;padding:13px 14px;margin-bottom:12px;font-family:inherit;cursor:pointer">'
+      + '<span style="display:flex;justify-content:space-between;gap:10px;font-size:13px;font-weight:600;color:var(--text)"><span>' + (got ? 'One step left: keep your points safe' : 'Keep your card safe') + '</span><span aria-hidden="true">›</span></span>'
+      + '<span style="display:flex;gap:4px;margin:9px 0 8px">' + [0, 1, 2].map(i => '<span style="flex:1;height:5px;border-radius:3px;background:' + (i < done ? 'var(--gold)' : 'var(--border2)') + '"></span>').join('') + '</span>'
+      + '<span style="font-size:11px;color:var(--text2);line-height:1.5">Joined ✓ · ' + (got ? 'Collected ✓' : 'Collect') + ' · Save a code in case you lose this phone</span></button>';
+  }
+}
+function pvSafe() {
+  const again = Store.get('pvSaved_v1', false);
+  openSheet(pvTitle(again ? 'Make a new recovery code?' : 'Keep your points if you lose your phone')
+    + pvPara(again ? 'We can’t show the old one, because we don’t keep it. A new code replaces it.' : 'Your card has no name, email or phone number on it, so this code is the only way to get it back.')
+    + '<button id="pv-mk" style="' + PV_BTN + '">' + (again ? 'Make a new code' : 'Get my code') + '</button>');
+  document.getElementById('pv-mk').onclick = pvSafeCode;
+}
+async function pvSafeCode() {
+  pvWait('Making your code…');
+  let code; try { code = (await PV.call('safeguard')).code; } catch (e) { return pvSorry(e.message, pvSafeCode); }
+  // Until they have put it somewhere, the reminder stays on.
+  Store.set('pvSaved_v1', false); pvSafeStrip();
+  const link = location.origin + location.pathname + '#r=' + code, note = 'My Privilege recovery code: ' + code + '\nOpen this on my new phone: ' + link;
+  openSheet(pvTitle('Save this somewhere off this phone') + pvPara('Send it to yourself, or write it down. Anyone who has it can take your points, so keep it private.')
+    + '<div id="pv-rcode" style="font-size:21px;font-weight:600;letter-spacing:1px;text-align:center;font-variant-numeric:tabular-nums;color:var(--text);background:var(--gold-bg);border-radius:14px;padding:20px 6px;margin-top:14px;user-select:all;-webkit-user-select:all">' + code + '</div>'
+    + '<button id="pv-share" style="' + PV_BTN + '">' + (navigator.share ? 'Send it to myself' : 'Copy it') + '</button>'
+    + '<button id="pv-wrote" style="width:100%;padding:11px;margin-top:8px;background:none;border:0.5px solid var(--border2);border-radius:10px;font-size:12px;color:var(--text2);font-family:inherit;cursor:pointer">I’ve saved it</button>');
+  const done = () => { Store.set('pvSaved_v1', true); pvSafeStrip(); openSheet(pvTitle('All done. Your points are safe.') + pvPara('On a new phone, open Privilege and choose “Get your points back”.') + '<button style="' + PV_BTN + '" onclick="closeSheet()">OK</button>'); };
+  document.getElementById('pv-wrote').onclick = done;
+  document.getElementById('pv-share').onclick = async e => {
+    const b = e.currentTarget;
+    if (navigator.share) { try { await navigator.share({ text: note }); done(); } catch (x) {} return; }
+    try { await navigator.clipboard.writeText(note); b.textContent = 'Copied. Now paste it somewhere safe'; } catch (x) { b.textContent = 'Press and hold the code to copy it'; }
+  };
+}
+function pvRestore(code) {
+  openSheet('<form id="pv-rf">' + pvTitle('Get your points back') + pvPara('Your cards will move to this phone and stop working on the old one.')
+    + '<label for="pv-rin" style="display:block;font-size:11.5px;color:var(--text2);margin:14px 0 6px">Your 16-character recovery code</label>'
+    + '<input id="pv-rin" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="30" style="width:100%;box-sizing:border-box;padding:14px 8px;font-size:18px;text-align:center;letter-spacing:1px;border:1px solid var(--border2);border-radius:10px;background:var(--surface);color:var(--text);font-family:inherit">'
+    + '<div id="pv-rmsg" role="status" style="font-size:12px;line-height:1.5;color:var(--red,#c0392b);min-height:18px;margin-top:8px"></div><button id="pv-rgo" style="' + PV_BTN + ';margin-top:4px">Move my cards here</button></form>');
+  const inp = document.getElementById('pv-rin'), msg = document.getElementById('pv-rmsg'), go = document.getElementById('pv-rgo'); inp.value = code || '';
+  document.getElementById('pv-rf').onsubmit = async e => {
+    e.preventDefault(); go.disabled = true; msg.textContent = '';
+    let d;
+    try { await PV.anonymous(); d = await PV.call('restore', { code: inp.value }); } catch (x) { msg.textContent = x.message; go.disabled = false; return; }
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    Store.set('pvSaved_v1', true); pvApply(d);
+    openSheet(pvTitle('Welcome back') + pvPara((d.cards.length === 1 ? 'Your card is' : 'Your ' + d.cards.length + ' cards are') + ' on this phone now, with everything you’d collected. Your recovery code still works, so keep it.') + '<button style="' + PV_BTN + '" onclick="closeSheet()">See my cards</button>');
+  };
 }
 
 
