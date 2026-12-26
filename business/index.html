@@ -804,6 +804,7 @@ select.f-input option{background:var(--surface)}
       <div id="rewards-body" style="font-size:12px"></div>
     </div>
 
+    <button class="btn-primary" id="pv-redeem" style="display:none;margin:0 0 14px" onclick="pvTill()">Redeem for a customer</button>
     <div class="qr-box" id="dash-qr-card">
       <div class="qr-label">Your till QR — this is how it starts</div>
       <div class="qr-hint">Customers scan to join and collect</div>
@@ -6145,7 +6146,7 @@ function memberPanelHTML(rec, m) {
     if (e.type === 'stampRedeem') return 'Reward redeemed · ' + fmtDay(e.at) + prov(e);
     return e.type;
   }).map(s => '<div class="op-txt" style="padding:3px 0">' + s + '</div>').join('');
-  if (rec.server) return '<div class="tm-section" style="margin-top:0"><div class="f-hint">Sales arrive from your till system, so there is nothing to type in. Redeeming at the till is the next thing being built.</div></div>'
+  if (rec.server) return '<div class="tm-section" style="margin-top:0"><div class="f-hint">Sales arrive from your till system, so there is nothing to type in. To redeem, the customer shows you a code: use Redeem on the dashboard.</div></div>'
     + (recent ? '<div class="tm-section"><label class="f-label">Recent</label>' + recent + '</div>' : '');
   return '<div class="tm-section" style="margin-top:0"><div id="cr-msg-' + m.memberNo + '"></div>' + credit + '</div>'
     + redeem
@@ -6706,7 +6707,7 @@ function pvDashboard(rec) {
   if (a) a.innerHTML = live ? pvQR(pvJoinLink(rec), 150) : none;
   if (b) b.innerHTML = live ? pvQR(pvJoinLink(rec), 300) : '';
   show('dash-print-btn', live); show('add-test-member', !live); show('danger-title', !live); show('danger-card', !live); show('danger-hint', !live);
-  show('pv-account', live); show('promo-live-note', live); show('ff-live-note', live);
+  show('pv-redeem', live); show('pv-account', live); show('promo-live-note', live); show('ff-live-note', live);
   setText('pv-account-email', (PV.session() || {}).email || 'Signed out');
   setText('pv-till-state', rec && rec.till ? 'Connected to ' + rec.till.charAt(0).toUpperCase() + rec.till.slice(1) : 'Not connected yet');
 }
@@ -6725,6 +6726,35 @@ function pvBoot() {
   }
   pvRecoverFromHash();
   document.addEventListener('visibilitychange', () => { if (!document.hidden) pvRefresh(); });
+}
+
+// ── Taking a redemption at the till ─────────────────────────────────────
+function pvTill() {
+  if (!permits('credit')) return;
+  pvSheet('<form id="pv-till"><div style="font-family:var(--font-serif);font-size:19px;font-weight:600">Redeem</div>'
+    + '<label for="pv-tcode" style="display:block;font-size:12px;color:var(--text-slate);margin:5px 0 12px">Type the six digits on the customer’s phone.</label>'
+    + '<input class="f-input" id="pv-tcode" inputmode="numeric" autocomplete="off" maxlength="7" required style="font-size:30px;text-align:center;letter-spacing:6px;padding:14px">'
+    + '<div id="pv-msg" role="status" style="font-size:12px;line-height:1.5;min-height:18px;margin-top:10px"></div><button class="btn-primary" id="pv-go">Check code</button></form>');
+  document.getElementById('pv-tcode').focus();
+  document.getElementById('pv-till').onsubmit = async e => {
+    e.preventDefault(); pvBusy(true); pvMsg('Checking…');
+    try { pvTillShow(await PV.call('till_find', { code: val('pv-tcode') })); } catch (x) { pvMsg(x.message, true); } finally { pvBusy(false); }
+  };
+}
+function pvTillShow(t) {
+  if (t.status !== 'open') { pvMsg(t.status === 'done' ? 'That code has already been used.' : 'That code has run out. Ask the customer for a new one.', true); return; }
+  const rec = loadRecord(), what = t.reward ? 'Give: ' + t.reward : t.value != null ? 'Take ' + t.currency + ' ' + t.value.toFixed(Number.isInteger(t.value) ? 0 : 2) + ' off the bill' : 'Give the reward';
+  pvSheet('<div style="font-family:var(--font-serif);font-size:23px;font-weight:600;line-height:1.3">' + esc(what) + '</div>'
+    + '<div style="font-size:12.5px;color:var(--text-slate);line-height:1.6;margin:8px 0 4px">Member ' + esc(formatMemberNumber(rec.bizNum, t.memberNum)) + ' uses ' + t.pts.toLocaleString('en-GB') + (t.reward || t.value == null ? ' stamps' : ' points') + '.</div>'
+    + (t.value != null ? '<div style="font-size:12.5px;color:var(--text-slate);line-height:1.6">Add the discount in your till first, then confirm here.</div>' : '')
+    + '<div id="pv-msg" role="status" style="font-size:12px;line-height:1.5;min-height:18px;margin-top:10px"></div>'
+    + '<button class="btn-primary" id="pv-go">Done, take the ' + (t.value != null ? 'points' : 'stamps') + '</button><button class="btn-secondary" onclick="pvTill()">Back</button>');
+  document.getElementById('pv-go').onclick = async () => {
+    pvBusy(true); pvMsg('One moment…');
+    // Safe to press twice, or again after a lost connection: a code counts once.
+    try { await PV.call('till_take', { code: t.code, by: STAFF_BY() || '' }); pvSheetClose(); notice('Done. The customer’s card is up to date.'); pvRefresh(); }
+    catch (x) { pvMsg(x.message, true); pvBusy(false); }
+  };
 }
 
 // Integrity beacon — MUST remain the final statement of this script.

@@ -1275,6 +1275,57 @@ function pvBoot() {
   if (!go()) pvSync();
 }
 
+// ── Spending points ─────────────────────────────────────────────────────
+// A code moves nothing. Points leave the card when the shop confirms.
+function pvWorth(card, pts) {
+  let need = pts, v = 0; const lots = [];
+  (card.chain || []).forEach(e => {
+    if (e.pts > 0 && (e.type === 'earn' || e.type === 'bonus' || e.type === 'adjust')) { lots.push({ p: e.pts, v: e.pointValueAtEarn || 0, t: e.externalTxnId }); return; }
+    let n = Math.abs(e.pts);
+    const take = l => { const k = Math.min(l.p, n); l.p -= k; n -= k; };
+    if (e.type === 'adjust' && e.externalTxnId) lots.filter(l => l.t === e.externalTxnId).forEach(take);
+    lots.forEach(take);
+  });
+  lots.forEach(l => { const k = Math.min(l.p, need); need -= k; v += k * l.v; });
+  return v;
+}
+function pvRedeem(id) {
+  const c = smeById(id); if (!c) return;
+  if (c.mechanic !== 'points') return pvRedeemCode(c);
+  const have = c.pointsBalance, min = c.minRedeem, opts = [...new Set([min, min * 2, min * 5, have])].filter(n => n <= have).sort((a, b) => a - b);
+  openSheet(pvTitle('How many points do you want to use?') + pvPara('You have ' + have.toLocaleString() + ' at ' + c.name + '.')
+    + '<div id="pv-opts" style="display:flex;flex-direction:column;gap:8px;margin-top:14px">' + opts.map(n => '<button data-n="' + n + '" style="display:flex;justify-content:space-between;align-items:center;padding:14px;background:var(--surface);border:1px solid var(--border2);border-radius:10px;font-family:inherit;font-size:13.5px;color:var(--text);cursor:pointer"><span>' + (n === have ? 'All ' : '') + n.toLocaleString() + ' points</span><b>' + escM(smeMoney(c.currency, pvWorth(c, n))) + ' off</b></button>').join('') + '</div>');
+  document.querySelectorAll('#pv-opts button').forEach(b => { b.onclick = () => pvRedeemCode(c, Number(b.dataset.n)); });
+}
+async function pvRedeemCode(c, pts) {
+  pvWait('Getting your code…');
+  let r;
+  try { r = await PV.call('redeem', { bizNum: c.bizNum, pts }); } catch (e) { await pvSync(true); return pvSorry(e.message, e.status === 409 ? null : () => pvRedeemCode(c, pts)); }
+  const what = r.reward ? r.reward : r.value != null ? smeMoney(r.currency, r.value) + ' off' : 'Your reward';
+  const till = new Date(r.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  openSheet('<div id="pv-code" style="text-align:center">' + pvTitle(what)
+    + pvPara('Show this to the staff before you pay.')
+    + '<div aria-label="Code ' + r.code.split('').join(' ') + '" style="font-size:46px;font-weight:600;letter-spacing:4px;font-variant-numeric:tabular-nums;color:var(--text);background:var(--gold-bg);border-radius:14px;padding:22px 0;margin-top:16px">' + r.code.slice(0, 3) + ' ' + r.code.slice(3) + '</div>'
+    + pvPara('Works once, until ' + till + '. Nothing leaves your card until the shop confirms.')
+    + '<button id="pv-drop" style="width:100%;padding:11px;margin-top:12px;background:none;border:0.5px solid var(--border2);border-radius:10px;font-size:12px;color:var(--text2);font-family:inherit;cursor:pointer">Don’t use them now</button></div>');
+  const showing = () => document.querySelector('#pv-code [aria-label="Code ' + r.code.split('').join(' ') + '"]') && document.getElementById('bs-sheet').classList.contains('open');
+  document.getElementById('pv-drop').onclick = () => { closeSheet(); PV.call('unredeem', { bizNum: c.bizNum }).catch(() => {}); };
+  while (true) {
+    await new Promise(ok => setTimeout(ok, 4000));
+    if (!showing()) return;
+    if (document.hidden) continue;
+    let s; try { s = await PV.call('redeeming', { bizNum: c.bizNum }); } catch (e) { continue; }
+    if (!showing()) return;
+    if (s.status === 'done') {
+      await pvSync(true);
+      openSheet(pvTitle('Done. Enjoy!') + pvPara(what + ' at ' + c.name + '. ' + (c.mechanic === 'points' ? c.pointsBalance.toLocaleString() + ' points left.' : 'Your card starts again.')) + '<button style="' + PV_BTN + '" onclick="openSMESheet(pvCard(' + c.bizNum + '))">See my card</button>');
+      return;
+    }
+    if (s.status === 'expired') return pvSorry('That code has run out. Nothing has left your card.', () => pvRedeemCode(c, pts));
+    if (s.status !== 'open') return closeSheet();
+  }
+}
+
 
 // Live cross-app refresh: both installed apps share this origin's storage,
 // and the browser fires 'storage' in every OTHER same-origin window on a
@@ -10090,7 +10141,7 @@ function openSMESheet(merchant){
     </div>`:'';
   const termsLine = merchant.source==='record' ? `<div style="font-size:9.5px;color:var(--text3);margin:-4px 0 10px">Programme terms v${merchant.termsVersion||1} · changes forward-only, earned value kept${isPts?` · min redeem ${(merchant.minRedeem||0).toLocaleString()} pts · points expire ${merchant.expiryMonths?merchant.expiryMonths+' months after inactivity':'never'}`:''}</div>`:'';
   const ready=smeRewardReady(merchant);
-  const redeemBtn=ready&&merchant.server?`<div style="padding:11px 12px;background:var(--gold-bg);border-radius:10px;font-size:11.5px;color:var(--text);line-height:1.55;margin-bottom:10px"><b>Reward ready:</b> ${merchant.reward||'your reward'}. Redeeming at the till opens soon; your balance is safe until then.</div>`:ready?`<button onclick="smeRedeem(${merchant.id})" style="width:100%;padding:12px;background:var(--gold);border:none;border-radius:10px;font-size:13px;font-weight:600;color:#0D1117;cursor:pointer;font-family:inherit;margin-bottom:10px">✦ Redeem at the till — ${merchant.reward||'your reward'}</button>`:'';
+  const redeemBtn=ready&&merchant.server?`<button onclick="pvRedeem(${merchant.id})" style="width:100%;padding:13px;background:var(--gold);border:none;border-radius:10px;font-size:13.5px;font-weight:600;color:#0D1117;cursor:pointer;font-family:inherit;margin-bottom:10px">${isPts?'Use my points':'Get my reward'}</button>`:ready?`<button onclick="smeRedeem(${merchant.id})" style="width:100%;padding:12px;background:var(--gold);border:none;border-radius:10px;font-size:13px;font-weight:600;color:#0D1117;cursor:pointer;font-family:inherit;margin-bottom:10px">✦ Redeem at the till — ${merchant.reward||'your reward'}</button>`:'';
   // The till is the ONLY place value is created. Demo businesses expose a
   // clearly-labelled simulator so the loop can be exercised end-to-end; real
   // businesses state honestly that live crediting arrives with their link.
