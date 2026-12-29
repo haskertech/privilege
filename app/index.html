@@ -13917,7 +13917,7 @@ if (!Store.get('onboarded', null)) {
 }
 
 </script>
-<script>applyRewardsMode();ingestRecordFromHash();pvBoot();</script>
+<script>applyRewardsMode();if(!pvLink(location.hash))ingestRecordFromHash();pvBoot();</script>
 <script>
 // Service worker: registered only over http(s); file:// stays clean.
 if (location.protocol.indexOf('http') === 0 && 'serviceWorker' in navigator) {
